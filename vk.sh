@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# vpskit (vk) —— 小白一键工具  v0.2
+# vpskit (vk) —— 小白一键工具  v0.3
 # 适配: Ubuntu 22/24, Debian 11/12   需要 root
 # 用法: bash vk.sh    安装后直接输入: vk
 
-VK_VERSION="0.2"
+VK_VERSION="0.3"
 VK_DIR="/etc/vpskit"
 VK_CONF="$VK_DIR/vpskit.conf"
 VK_NODES="$VK_DIR/nodes.txt"
@@ -1685,6 +1685,272 @@ report(){
   pause
 }
 
+# ---------- 网络调优 ----------
+NET_DROP="/etc/sysctl.d/99-vpskit-network.conf"
+NET_STATE="$VK_BAK/network"
+NET_CC=net.ipv4.tcp_congestion_control
+NET_Q=net.core.default_qdisc
+
+net_status(){
+  echo "当前 TCP 算法: $(sysctl -n "$NET_CC" 2>/dev/null || echo 未知)"
+  echo "默认队列: $(sysctl -n "$NET_Q" 2>/dev/null || echo 未知)"
+  echo "可用算法: $(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || echo 未知)"
+  [[ -e "$NET_DROP" ]] && echo "存在持久配置: $NET_DROP"
+  [[ -f "$NET_STATE/original" ]] && echo "首次调整前的运行值: $(cat "$NET_STATE/original")"
+  if command -v tc >/dev/null; then
+    echo "实际根队列:"
+    tc qdisc show | awk '/ root / {print $5, $2}'
+  fi
+  echo "默认队列不代表当前网卡队列。测试时请新建 TCP 连接。"
+}
+
+net_values(){
+  local cc q
+  cc=$(sysctl -n "$NET_CC") && q=$(sysctl -n "$NET_Q") || return 1
+  [[ "$cc" =~ ^[a-zA-Z0-9_-]+$ && "$q" =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
+  echo "$cc $q"
+}
+
+net_write(){
+  local cc q extra
+  read -r cc q extra <<< "$1"
+  [[ "$cc" =~ ^[a-zA-Z0-9_-]+$ && "$q" =~ ^[a-zA-Z0-9_-]+$ && -z "$extra" ]] || return 1
+  sysctl -q -w "$NET_Q=$q" && sysctl -q -w "$NET_CC=$cc" &&
+    [[ "$(net_values)" == "$cc $q" ]]
+}
+
+net_file(){
+  printf '%s\n' '# vpskit network' "$NET_Q=fq" "$NET_CC=bbr"
+}
+
+net_tune(){
+  local mode=$1 before target="bbr fq" original="$NET_STATE/original" tmp new_backup=0
+  before=$(net_values) || { err "无法读取内核参数，本次不修改"; return 1; }
+  if [[ -e "$NET_DROP" || -L "$NET_DROP" ]]; then
+    if [[ ! -f "$original" || ! -f "$NET_DROP" || -L "$NET_DROP" ]] || ! net_file | cmp -s - "$NET_DROP"; then
+      err "配置文件已存在且不受本菜单管理，保留原文件: $NET_DROP"; return 1
+    fi
+  fi
+  case "$mode" in
+    undo)
+      [[ -f "$original" ]] || { warn "没有本菜单的备份"; return 1; }
+      target=$(cat "$original") || return 1
+      confirm "恢复为 $target 并移除本菜单保存的开机配置吗" || return 0 ;;
+    trial)
+      [[ ! -e "$NET_DROP" ]] || { warn "已有持久配置，请先撤销"; return 1; }
+      confirm "临时启用 BBR + fq（重启后按系统配置加载）吗" || return 0 ;;
+    save)
+      confirm "启用 BBR + fq 并保存到 $NET_DROP 吗" || return 0 ;;
+    *) return 1 ;;
+  esac
+  if [[ "$mode" != undo ]]; then
+    if ! sysctl -n net.ipv4.tcp_available_congestion_control | grep -qw bbr; then
+      modprobe tcp_bbr 2>/dev/null || :
+      sysctl -n net.ipv4.tcp_available_congestion_control | grep -qw bbr ||
+        { err "内核未提供 BBR，请检查 VPS 虚拟化和内核支持"; return 1; }
+    fi
+    if [[ ! -f "$original" ]]; then
+      (umask 077; mkdir -p "$NET_STATE" && set -C && echo "$before" > "$original") ||
+        { err "无法保存原始运行值，本次不修改"; return 1; }
+      new_backup=1
+    fi
+  fi
+  if net_write "$target"; then
+    case "$mode" in
+      trial) ok "已临时启用，建议现在复测"; return 0 ;;
+      save)
+        if [[ -e "$NET_DROP" ]]; then ok "已重新应用"; return 0; fi
+        if tmp=$(mktemp "$NET_DROP.XXXXXX") && net_file > "$tmp" && ln "$tmp" "$NET_DROP"; then
+          rm -f -- "$tmp"
+          ok "已保存。其他 sysctl 文件可能覆盖设置，重启后请检查状态"; return 0
+        fi
+        [[ -n "$tmp" ]] && rm -f -- "$tmp" ;;
+      undo)
+        if rm -f -- "$NET_DROP"; then
+          rm -f -- "$original" || warn "请检查备份文件 $original"
+          ok "已恢复运行值，其他手动配置保持不变"; return 0
+        fi ;;
+    esac
+  fi
+  err "调整失败，尝试恢复本次操作前的参数"
+  if [[ "$(net_values)" == "$before" ]] || net_write "$before"; then
+    (( new_backup )) && rm -f -- "$original"
+    warn "已确认运行值为 $before"
+  else
+    err "自动恢复失败，请手动核对原值 $before"
+  fi
+  return 1
+}
+
+net_tools(){
+  local bin packages=()
+  for bin in "$@"; do
+    command -v "$bin" >/dev/null && continue
+    case "$bin" in
+      ping) packages+=(iputils-ping) ;;
+      mtr) packages+=(mtr-tiny) ;;
+      iperf3) packages+=(iperf3) ;;
+      *) return 1 ;;
+    esac
+  done
+  (( ${#packages[@]} )) || return 0
+  confirm "缺少工具，安装 ${packages[*]} 吗" || return 1
+  apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y "${packages[@]}" ||
+    { err "安装失败，请检查软件源"; return 1; }
+}
+
+net_host(){
+  [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$ ]]
+}
+
+net_port(){
+  [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 ))
+}
+
+net_route(){
+  local host=$1
+  net_host "$host" || { err "请输入 IPv4 或域名"; return 1; }
+  net_tools ping || return 1
+  info "本机 → $host，10 次 Ping"
+  ping -4 -n -c 10 -W 2 "$host" || warn "目标可能限制 ICMP，请结合 TCP 测试"
+  confirm "继续执行 15 轮 MTR 路由追踪吗" || return 0
+  net_tools mtr || return 1
+  timeout 45 mtr -4 -n -r -w -c 15 "$host" || warn "MTR 失败或超时"
+  echo "先看终点。中间跳超时但终点正常，不能据此判断丢包。"
+}
+
+net_relay(){
+  local lp host port i=0 n
+  local -a rules
+  [[ -s "$VK_FWD" ]] || { warn "没有 Realm 转发记录，请在中转机运行或使用手动线路检测"; return 1; }
+  mapfile -t rules < "$VK_FWD"
+  for n in "${rules[@]}"; do
+    IFS='|' read -r lp host port <<< "$n"
+    echo "$((++i)). 本机 $lp → $host:$port"
+  done
+  n=$(ask "检测第几条规则: ")
+  [[ "$n" =~ ^[1-9][0-9]{0,5}$ ]] && (( n <= i )) || { err "编号无效"; return 1; }
+  IFS='|' read -r lp host port <<< "${rules[n-1]}"
+  net_port "$lp" && net_host "$host" && net_port "$port" || { err "转发记录格式无效"; return 1; }
+  systemctl is-active --quiet vpskit-realm && ok "Realm 服务运行中" || warn "Realm 服务未运行"
+  ss -lntH | awk -v p=":$lp" '$4 ~ p"$" {found=1} END {exit !found}' &&
+    ok "本机 TCP $lp 已监听" || warn "本机 TCP $lp 未监听"
+  timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$host" "$port" 2>/dev/null &&
+    ok "落地 TCP $host:$port 可连接" || warn "落地 TCP 未连通，纯 UDP 节点可能正常"
+  echo "这里只检查中转机到落地机，无法验证客户端到中转机、UDP 或最终出口。"
+  net_route "$host"
+}
+
+# 每条记录为 时间、目标、端口、方向、本机算法、默认队列、接收 Mbps、重传次数。
+net_result(){
+  jq -er '
+    if .error then error(.error) else .end end |
+    select((.sum_received.bits_per_second | type) == "number") |
+    [(.sum_received.bits_per_second / 10000 | round / 100), (.sum_sent.retransmits // "-")] | @tsv'
+}
+
+net_compare(){
+  local file="$NET_STATE/speeds.tsv"
+  [[ -s "$file" ]] || { warn "还没有测速记录"; return 0; }
+  LC_ALL=C awk -F '\t' -v host="$1" -v port="$2" -v dir="$3" '
+    NF==8 && $2==host && $3==port && $4==dir {
+      prev=last; old=speed; speed=$7
+      last=$1 "  " $5 "/" $6 "  " $7 " Mbps  Retr=" $8
+    }
+    END {
+      if (!last) exit
+      print host ":" port "  " dir
+      if (prev) print "上次  " prev
+      print "本次  " last
+      if (prev && old>0) printf "速度变化  %+.1f%%\n", (speed-old)*100/old
+    }' "$file"
+}
+
+net_history(){
+  local file="$NET_STATE/speeds.tsv" host port dir
+  [[ -s "$file" ]] || { warn "还没有测速记录"; return 0; }
+  echo "最近 200 条中的 10 组单连接对比（TX 本机发送，RX 本机接收）"
+  while IFS=$'\t' read -r host port dir; do
+    net_compare "$host" "$port" "$dir"
+  done < <(tail -n 200 "$file" | tac | awk -F '\t' 'NF==8 && !seen[$2,$3,$4]++ {print $2 FS $3 FS $4}' | head -n 10)
+  echo "对比时请保持路径、对端和时段尽量一致。算法和队列仅记录本机默认值。"
+}
+
+net_speed(){
+  local host port dir cc q json result speed retr values
+  local -a flags=()
+  host=$(ask "对端 iperf3 服务器 IPv4 或域名: ")
+  port=$(ask "测速端口（回车 5201，不是节点端口）: "); port=${port:-5201}
+  net_host "$host" && net_port "$port" || { err "目标或端口无效"; return 1; }
+  case "$(ask '1. 本机发送 TX（验证本机 BBR）  2. 本机接收 RX（下载）: ')" in
+    1) dir=TX ;;
+    2) dir=RX; flags=(-R) ;;
+    *) return 1 ;;
+  esac
+  net_tools iperf3 || return 1
+  confirm "进行 5 秒 TCP 单连接测速？300 Mbps 时约消耗 188 MB，实际用量随速率变化" || return 0
+  values=$(net_values) || values="unknown unknown"
+  read -r cc q <<< "$values"
+  info "正在测速 $host:$port ($dir) ..."
+  if ! json=$(timeout 25 iperf3 -4 -c "$host" -p "$port" -J -t 5 "${flags[@]}") ||
+     ! result=$(net_result <<< "$json"); then
+    err "测速失败或超时。检查对端监听、端口和防火墙，单次服务需重新启动。"
+    return 1
+  fi
+  IFS=$'\t' read -r speed retr <<< "$result"
+  ok "接收速率 $speed Mbps，发送端重传 $retr 次"
+  if (umask 077; mkdir -p "$NET_STATE" &&
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date '+%F %T')" "$host" "$port" "$dir" "$cc" "$q" "$speed" "$retr" >> "$NET_STATE/speeds.tsv"); then
+    net_compare "$host" "$port" "$dir"
+  else
+    warn "测速完成，保存记录失败"
+  fi
+}
+
+net_server(){
+  local port
+  port=$(ask "单次监听端口（回车 5201）: "); port=${port:-5201}
+  net_port "$port" || { err "端口无效"; return 1; }
+  port_in_use "$port" && { warn "端口已占用，不会停止已有服务"; return 1; }
+  net_tools iperf3 || return 1
+  warn "将监听所有 IPv4 地址。请先用安全组仅允许测速端 IP 访问 TCP $port。"
+  confirm "启动一次性服务吗？最长 120 秒，不自动开放防火墙" || return 0
+  info "请在另一台机器使用菜单 14 → 5，端口 $port"
+  timeout -k 3 120 iperf3 -4 -s -1 -p "$port" || warn "服务到期或启动失败"
+}
+
+menu_network(){
+  local choice
+  while true; do
+    clear; info "== 网络调优与中转检测 =="
+    echo "1. 查看 TCP 算法和队列"
+    echo "2. 临时启用 BBR + fq"
+    echo "3. 启用并保存 BBR + fq"
+    echo "4. 恢复首次调整前的运行值"
+    echo "5. 线路测速（iperf3 客户端）"
+    echo "6. 开启一次性测速服务（对端）"
+    echo "7. 查看测速历史和前后对比"
+    echo "8. 检测 Realm 中转质量"
+    echo "9. 手动检测 Ping / MTR 路由"
+    echo "0. 返回"
+    read -rp "请选择: " choice || return
+    case "$choice" in
+      1) net_status ;;
+      2) net_tune trial ;;
+      3) net_tune save ;;
+      4) net_tune undo ;;
+      5) net_speed ;;
+      6) net_server ;;
+      7) net_history ;;
+      8) net_relay ;;
+      9) net_route "$(ask '目标 IPv4 或域名: ')" ;;
+      0) return 0 ;;
+      *) continue ;;
+    esac
+    pause
+  done
+}
+
 # ---------- 新手向导 ----------
 wizard(){
   do_check; pause
@@ -1722,6 +1988,7 @@ main_menu(){
     echo "11. 备份与撤销"
     echo "12. 查看面板地址和密码"
     echo "13. Komari 探针（监控所有机器）"
+    echo "14. 网络调优与中转检测（BBR / 测速 / 路由）"
     echo " 0. 退出"
     line
     case "$(ask '请输入数字: ')" in
@@ -1738,6 +2005,7 @@ main_menu(){
       11) menu_backup ;;
       12) show_panel; pause ;;
       13) menu_komari ;;
+      14) menu_network ;;
       0) exit 0 ;;
     esac
   done
