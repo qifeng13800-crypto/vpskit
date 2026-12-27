@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# vpskit (vk) —— 小白一键工具  v0.3
+# vpskit (vk) —— 小白一键工具  v0.4
 # 适配: Ubuntu 22/24, Debian 11/12   需要 root
 # 用法: bash vk.sh    安装后直接输入: vk
 
-VK_VERSION="0.3"
+VK_VERSION="0.4"
 VK_DIR="/etc/vpskit"
 VK_CONF="$VK_DIR/vpskit.conf"
 VK_NODES="$VK_DIR/nodes.txt"
@@ -891,6 +891,7 @@ menu_relay(){
 # ---------- Komari 探针 ----------
 KM_DIR="/opt/komari"                    # 和官方脚本用同一个目录，方便以后用官方脚本升级
 KM_AGENT_CONF="$VK_DIR/komari-agent.json"
+KM_TIMER_BASE=/etc/systemd/system/vpskit-komari-backup
 km_arch(){ local a; a=$(arch_name); [[ "$a" == "unknown" ]] && return 1; echo "$a"; }
 km_server_installed(){ [[ -x "$KM_DIR/komari" ]]; }
 km_agent_installed(){ [[ -x "$KM_DIR/agent" ]]; }
@@ -1359,6 +1360,504 @@ km_domain(){
   esac
 }
 
+# ---------- Komari 主控搬家（单文件安装，Python 只用标准库） ----------
+km_code(){
+  cat <<'VK_KOMARI_PY'
+import hashlib
+import json
+import os
+import platform
+import re
+import shlex
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+import zipfile
+from contextlib import contextmanager
+from pathlib import Path
+
+HOME = Path("/opt/komari")
+STORE = Path("/var/backups/vpskit/komari")
+UNIT = Path("/etc/systemd/system/komari.service")
+CONF = Path("/etc/vpskit/vpskit.conf")
+REPORT = "last-restore.json"
+LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def ctl(*args, check=True):
+    return subprocess.run(["systemctl", *args], check=check).returncode == 0
+
+
+def active():
+    return ctl("is-active", "--quiet", "komari.service", check=False)
+
+
+def portnum(value):
+    require(re.fullmatch(r"[1-9][0-9]{0,4}", str(value)) and int(value) <= 65535, "端口无效")
+    return int(value)
+
+
+def local_port():
+    text = UNIT.read_text()
+    m = re.search(r"^ExecStart=/opt/komari/komari server -l 0\.0\.0\.0:(\d+)$", text, re.M)
+    require(m and "WorkingDirectory=/opt/komari\n" in text and not UNIT.is_symlink(),
+            "仅支持 vpskit 默认 systemd 主控，请先核对启动参数")
+    return portnum(m[1])
+
+
+def database(root):
+    counts = {}
+    for name in ("komari.db", "metrics.db"):
+        path = root / "data" / name
+        if name == "metrics.db" and not path.exists():
+            continue
+        require(path.is_file() and path.stat().st_size > 0, "缺少有效数据文件 " + name)
+        db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+        try:
+            db.execute("PRAGMA trusted_schema=OFF")
+            require(db.execute("PRAGMA quick_check").fetchone() == ("ok",), name + " 完整性检查失败")
+            tables = [r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+            require(tables, name + " 没有数据表")
+            if name == "komari.db" and "clients" in tables:
+                counts["clients"] = db.execute("SELECT count(*) FROM clients").fetchone()[0]
+            counts[name] = len(tables)
+        finally:
+            db.close()
+    return counts
+
+
+def describe(counts):
+    print("SQLite 校验通过，主库表数", counts["komari.db"],
+          "节点记录", counts.get("clients", "未知"), "监控库表数", counts.get("metrics.db", "未发现本地库"))
+
+
+def skip(folder, names):
+    return [name for name in names
+            if (Path(folder) == HOME / "data" and name == "backup") or name.endswith(".db-shm")]
+
+
+def snapshot(work, port, hold=False):
+    require(not (HOME / "data").is_symlink() and not (HOME / "komari").is_symlink(), "不支持链接目录或程序")
+    require(os.access(HOME / "komari", os.X_OK), "找不到主程序")
+    running = active()
+    try:
+        if running:
+            ctl("stop", "komari.service")
+        shutil.copy2(HOME / "komari", work / "komari")
+        shutil.copytree(HOME / "data", work / "data", symlinks=True, ignore=skip)
+        for p in work.rglob("*"):
+            require(not p.is_symlink() and (p.is_file() or p.is_dir()), "数据目录含链接或特殊文件，已中止")
+    finally:
+        if running and not hold:
+            ctl("start", "komari.service")
+    stats = database(work)
+    describe(stats)
+    return {"format": 1, "arch": platform.machine(), "port": port, "stats": stats}
+
+
+def backup(kind="manual", hold=False):
+    port = local_port()
+    name = time.strftime(kind + "-%Y%m%d-%H%M%S-") + os.urandom(4).hex() + ".zip"
+    target = STORE / name
+    with tempfile.TemporaryDirectory(dir=STORE) as tmp:
+        work = Path(tmp) / "snapshot"
+        work.mkdir()
+        meta = snapshot(work, port, hold)
+        archive = Path(tmp) / "bundle.zip"
+        with zipfile.ZipFile(archive, "x", zipfile.ZIP_DEFLATED, compresslevel=2) as z:
+            z.writestr("manifest.json", json.dumps(meta))
+            for path in work.rglob("*"):
+                z.write(path, path.relative_to(work).as_posix())
+        with zipfile.ZipFile(archive) as z:
+            require(z.testzip() is None, "备份读取校验失败")
+        sha = digest(archive)
+        archive.replace(target)
+    print("备份文件", target, "\nSHA256", sha, flush=True)
+    write(Path(str(target) + ".sha256"), (sha + "  " + name + "\n").encode())
+    if kind == "daily":
+        for old in sorted(STORE.glob("daily-*.zip"))[:-7]:
+            old.unlink()
+            Path(str(old) + ".sha256").unlink(missing_ok=True)
+    return target, sha
+
+
+def unpack(path, expected, work):
+    require(re.fullmatch("[a-fA-F0-9]{64}", expected) and digest(path) == expected.lower(),
+            "SHA256 不一致，未恢复")
+    with zipfile.ZipFile(path) as z:
+        names = set()
+        size = 0
+        for item in z.infolist():
+            name = item.filename.rstrip("/")
+            require(name not in names and "\\" not in name and ":" not in name
+                    and all(part not in ("", ".", "..") for part in name.split("/"))
+                    and name != "data/backup" and not name.startswith("data/backup/")
+                    and (name in ("manifest.json", "komari", "data") or name.startswith("data/"))
+                    and (item.external_attr >> 16) & 0o170000 in (0, 0o100000, 0o040000),
+                    "备份路径或文件类型不合法")
+            names.add(name)
+            size += item.file_size
+        require({"manifest.json", "komari", "data/komari.db"} <= names, "不是完整的 vpskit 主控备份")
+        require(size + 16777216 < shutil.disk_usage(work).free, "目标磁盘剩余空间不足")
+        require(z.getinfo("manifest.json").file_size < 65536, "清单过大")
+        meta = json.loads(z.read("manifest.json"))
+        require(meta["format"] == 1 and meta["arch"] == platform.machine(), "格式或 CPU 架构不匹配")
+        portnum(meta["port"])
+        # 手动写入普通文件，不还原归档中的权限、所有者或链接。
+        for item in z.infolist():
+            dest = work / item.filename
+            if item.is_dir():
+                dest.mkdir(parents=True, exist_ok=True)
+            else:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with z.open(item) as stream, dest.open("xb") as out:
+                    shutil.copyfileobj(stream, out)
+    require((work / "komari").is_file(), "缺少主程序")
+    (work / "komari").chmod(0o755)
+    require(database(work) == meta["stats"], "数据库与备份清单不一致")
+    describe(meta["stats"])
+    return meta
+
+
+def api(port, endpoint):
+    with LOCAL.open("http://127.0.0.1:%d/api/%s" % (port, endpoint), timeout=3) as response:
+        body = json.load(response)
+        require(isinstance(body, dict) and body.get("status") != "error", "主控接口返回异常")
+        return body.get("data", body)
+
+
+def health(port):
+    require(active(), "komari.service 未运行")
+    require(isinstance(api(port, "public"), dict), "主控接口未就绪")
+
+
+def verify():
+    port = local_port()
+    health(port)
+    print("本机主控和 /api/public 可访问，端口", port)
+    stats = database(HOME)
+    describe(stats)
+    last = STORE / REPORT
+    if last.is_file():
+        saved = json.loads(last.read_text())
+        print("上次恢复 SHA256", saved["sha"], "备份节点数", saved["stats"].get("clients", "未知"))
+        require(stats.get("clients") == saved["stats"].get("clients"), "节点数有变化，请核实增删记录")
+    try:
+        nodes = api(port, "nodes")
+        if isinstance(nodes, list):
+            print("公开可见节点数", len(nodes), "（不代表在线数量）")
+    except (OSError, ValueError):
+        print("无法匿名读取节点列表，私有站点请登录核实")
+    print("请在原域名后台检查在线节点、最新上报时间、历史曲线和主题。")
+
+
+def write(path, data, mode=0o600):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        temp = Path(f.name)
+        try:
+            f.write(data)
+            f.flush()
+            temp.chmod(mode)
+        except BaseException:
+            temp.unlink(missing_ok=True)
+            raise
+    temp.replace(path)
+
+
+def fresh(port):
+    state = subprocess.run(["systemctl", "show", "-p", "LoadState", "--value",
+                            "komari.service"], text=True, stdout=subprocess.PIPE).stdout.strip()
+    require(state == "not-found", "目标已存在主控服务，请先核实")
+    require(not any(p.exists() or p.is_symlink() for p in (HOME / "data", HOME / "komari", UNIT)),
+            "目标已有主控或数据，拒绝覆盖")
+    require(not active(), "目标已运行主控")
+    with socket.socket() as sock:
+        sock.bind(("0.0.0.0", port))
+
+
+def install_unit(port):
+    write(UNIT, ("""[Unit]
+Description=Komari Monitor Service
+After=network.target
+[Service]
+Environment="GODEBUG=disablethp=1"
+ExecStart=/opt/komari/komari server -l 0.0.0.0:%d
+WorkingDirectory=/opt/komari
+Restart=always
+User=root
+[Install]
+WantedBy=multi-user.target
+""" % port).encode(), 0o644)
+    ctl("daemon-reload")
+    ctl("enable", "komari.service")
+    # 保留目标机的面板、代理和 Agent 设置，不导入源机的 vpskit.conf。
+    old = CONF.read_bytes() if CONF.exists() else b""
+    lines = [s for s in old.splitlines() if not s.startswith(
+        (b"KOMARI_PORT=", b"KOMARI_USER=", b"KOMARI_PASS=", b"KOMARI_DOMAIN="))]
+    write(CONF, b"\n".join(lines) + ("\nKOMARI_PORT=%d\n" % port).encode())
+
+def restore(path, sha, requested, replace=False):
+    require(not HOME.is_symlink() and not CONF.is_symlink(), "目标路径不能是符号链接")
+    HOME.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=HOME) as tmp:
+        work = Path(tmp)
+        meta = unpack(path, sha, work)
+        if replace:
+            port = local_port()
+            backup("before-restore")
+        else:
+            port = portnum(requested or meta["port"])
+            fresh(port)
+        running = active()
+        prev = CONF.read_bytes() if CONF.exists() else None
+        # 回滚副本留在同一文件系统，失败时可以直接改名恢复。
+        old = Path(tempfile.mkdtemp(prefix=".vk-old-", dir=HOME))
+        moved = []
+        created = False
+        archive_dir = old / "data/backup"
+        existing_archives = HOME / "data/backup"
+        kept_archives = False
+        try:
+            if running:
+                ctl("stop", "komari.service")
+            for name in ("komari", "data"):
+                if replace:
+                    (HOME / name).rename(old / name)
+                (work / name).rename(HOME / name)
+                moved.append(name)
+            if archive_dir.exists() or archive_dir.is_symlink():
+                archive_dir.rename(existing_archives)
+                kept_archives = True
+            if not replace:
+                created = True
+                install_unit(port)
+            ctl("start", "komari.service")
+            for _ in range(30):
+                try:
+                    health(port)
+                    break
+                except (ValueError, OSError):
+                    time.sleep(1)
+            else:
+                raise RuntimeError("主控未通过启动检查")
+            require(database(HOME).get("clients") == meta["stats"].get("clients"), "恢复后节点数不符")
+            write(STORE / REPORT, json.dumps({"sha": sha, "stats": meta["stats"]}).encode())
+        except BaseException:
+            print("恢复失败，正在回滚。若中断，请检查", old, file=sys.stderr)
+            if created or moved:
+                ctl("stop", "komari.service", check=False)
+            if created:
+                ctl("disable", "komari.service", check=False)
+                UNIT.unlink(missing_ok=True)
+                ctl("daemon-reload")
+                if prev is None:
+                    CONF.unlink(missing_ok=True)
+                else:
+                    write(CONF, prev)
+            if kept_archives:
+                existing_archives.rename(archive_dir)
+            for name in ("komari", "data"):
+                if name in moved:
+                    (HOME / name).rename(work / name)
+                if (old / name).exists():
+                    (old / name).rename(HOME / name)
+            if running:
+                ctl("start", "komari.service")
+            old.rmdir()
+            raise
+        shutil.rmtree(old, ignore_errors=True)
+        print("已通过本机启动检查。HTTP 监听端口", port, "，未改 DNS、证书、反代或防火墙。")
+
+
+def migrate(host, ssh_port, port):
+    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", host), "请填写 IPv4 或域名")
+    require(active(), "请先确认源主控正常运行")
+    ssh = ["ssh", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15",
+           "-o", "ServerAliveCountMax=3", "-p", str(portnum(ssh_port)), "root@" + host]
+    engine = os.environ["VK_ENGINE"]
+    def remote(action, *args, stream=None):
+        command = shlex.join(["python3", "-c", engine, action, *args])
+        subprocess.run(ssh + [command], stdin=stream or subprocess.DEVNULL, check=True)
+    # 首次 SSH 做预检，确认架构、端口和主控目录；连接成功后才暂停源主控。
+    port = str(portnum(port or local_port()))
+    remote("preflight", port, platform.machine())
+    try:
+        path, sha = backup("migration", hold=True)
+        with path.open("rb") as stream:
+            remote("receive", port, sha, stream=stream)
+    except BaseException:
+        print("迁移未确认完成，尝试重启原主控。若 SSH 中断，请核对目标服务状态。", file=sys.stderr)
+        ctl("start", "komari.service")
+        raise
+    print("迁移成功。源主控已停止，保留原数据和开机设置。请配置目标 HTTPS，切换解析并核对上报。")
+    print("回退时先停止新主控、恢复原解析，再在旧机执行 systemctl start komari。")
+
+
+def run(args):
+    import fcntl
+    import signal
+    def interrupted(*_):
+        raise KeyboardInterrupt()
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, interrupted)
+    os.umask(0o077)
+    STORE.mkdir(parents=True, exist_ok=True)
+    STORE.chmod(0o700)
+    with (STORE / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        op = args[0]
+        if op == "backup":
+            backup()
+        elif op == "daily":
+            require(active(), "主控已停止，跳过定时任务")
+            backup("daily")
+        elif op == "restore":
+            # 固定本次读取的字节，避免检查和提取之间原始文件被替换。
+            with tempfile.TemporaryDirectory(dir=STORE) as tmp:
+                path = Path(tmp) / "local.zip"
+                shutil.copyfile(args[1], path)
+                restore(path, args[2], args[3], args[4] == "replace")
+        elif op == "verify":
+            verify()
+        elif op == "migrate":
+            migrate(*args[1:])
+        elif op == "preflight":
+            require(platform.machine() == args[2], "两机 CPU 架构不一致")
+            fresh(portnum(args[1]))
+            print("目标主控目录、CPU 架构与端口预检通过")
+        elif op == "receive":
+            with tempfile.TemporaryDirectory(dir=STORE) as tmp:
+                path = Path(tmp) / "incoming.zip"
+                with path.open("xb") as out:
+                    shutil.copyfileobj(sys.stdin.buffer, out)
+                restore(path, args[2], args[1])
+        else:
+            raise ValueError("未知操作")
+
+
+if __name__ == "__main__":
+    try:
+        run(sys.argv[1:])
+    except (Exception, KeyboardInterrupt) as exc:
+        sys.exit("Komari 操作未完成：" + (("命令失败 " + exc.cmd[0]) if
+                 isinstance(exc, subprocess.CalledProcessError) else str(exc) or "已取消"))
+VK_KOMARI_PY
+}
+
+km_engine(){
+  local code
+  code=$(km_code) || return 1
+  VK_ENGINE="$code" python3 -c "$code" "$@"
+}
+
+km_require_python(){
+  python3 -c 'import sys,sqlite3,fcntl; assert sys.version_info >= (3,9)' 2>/dev/null && return 0
+  err "此功能需要 Python 3.9+（Debian/Ubuntu 可安装 python3 和 libpython3-stdlib）"
+  return 1
+}
+
+km_schedule(){
+  local base=$KM_TIMER_BASE h f
+  systemctl list-timers --all vpskit-komari-backup.timer --no-pager
+  echo "1. 开启或更改每日备份   2. 关闭定时备份   0. 返回"
+  case "$(ask '请选择: ')" in
+    1)
+      km_require_python || return 1
+      [[ -x "$VK_BIN" && -f "$KM_DIR/data/komari.db" ]] || { err "请先安装新版 vk 和本地主控"; return 1; }
+      h=$(ask "每天几点备份（服务器本地时间 0-23，默认 4）: "); h=${h:-4}
+      [[ "$h" =~ ^([01]?[0-9]|2[0-3])$ ]] || { err "时间无效"; return 1; }
+      printf -v h '%02d' "$((10#$h))"
+      confirm "每天 $h:00 暂停主控复制本地数据后自动重启，仅保留最近 7 份定时备份吗" || return 0
+      for f in "$base.service" "$base.timer"; do
+        if [[ -L "$f" ]] || { [[ -e "$f" ]] && ! grep -qx '# vpskit managed' "$f"; }; then
+          err "已有其他配置，未覆盖 $f"; return 1
+        fi
+      done
+      cat > "$base.service" <<EOF || return 1
+# vpskit managed
+[Unit]
+Description=vpskit Komari daily snapshot
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/bin/bash $VK_BIN --komari-daily
+EOF
+      cat > "$base.timer" <<EOF || return 1
+# vpskit managed
+[Unit]
+Description=vpskit Komari daily timer
+[Timer]
+OnCalendar=*-*-* $h:00:00
+[Install]
+WantedBy=timers.target
+EOF
+      systemctl daemon-reload && systemctl enable vpskit-komari-backup.timer &&
+        systemctl restart vpskit-komari-backup.timer && ok "每日 $h:00 本地备份已启用" || { err "启用失败，请检查 systemd"; return 1; } ;;
+    2)
+      grep -qx '# vpskit managed' "$base.timer" 2>/dev/null || { warn "没有本工具的定时任务"; return 0; }
+      systemctl disable --now vpskit-komari-backup.timer && ok "已关闭，已有备份保留" ;;
+  esac
+}
+
+km_move_menu(){
+  local op=$1 file sha mode=new port host sshport
+  if [[ "$op" == 10 ]]; then km_schedule; return; fi
+  km_require_python || return 1
+  if [[ "$op" == 9 ]]; then km_engine verify; return; fi
+  echo "仅适用于 vpskit 默认 systemd 主控与本地 SQLite。外部数据库、反代、证书、DNS 和 Agent 不在备份内。"
+  echo "备份含主程序、节点密钥和历史数据，未加密。请妥善保存 ZIP 和原机显示的 SHA256。"
+  case "$op" in
+    6)
+      confirm "确认使用本地数据库，允许短暂停止主控复制数据后恢复运行吗" || return 0
+      km_engine backup ;;
+    7)
+      echo "最近的备份（仅支持本菜单生成的 ZIP）"
+      find "$VK_BAK/komari" -maxdepth 1 -type f -name '*.zip' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n 10 | cut -d' ' -f2-
+      file=$(ask "备份绝对路径: ")
+      [[ "$file" == /* && -f "$file" ]] || { err "文件不存在"; return 1; }
+      sha=$(ask "原机生成备份时显示的 SHA256: ")
+      if km_server_installed; then
+        mode=replace
+        warn "将先备份当前主控，再替换主程序和 data，保留本机监听端口。"
+      else
+        port=$(ask "新主控 HTTP 端口（回车沿用原端口）: ")
+        warn "新主控监听所有 IPv4 地址，请预先设置访问限制。"
+      fi
+      confirm "备份中的程序将以 root 运行。确认来自自己的可信主机并恢复吗" || return 0
+      km_engine restore "$file" "$sha" "$port" "$mode" || return 1
+      load_conf ;;
+    8)
+      command -v ssh >/dev/null || { err "缺少 SSH 客户端，请安装 openssh-client"; return 1; }
+      info "目标需要同架构 Debian/Ubuntu、systemd、Python 3.9+、root SSH 和空闲端口。可保留已有 Agent。"
+      host=$(ask "新 VPS 的 IPv4 或域名（不要填当前探针域名）: ")
+      sshport=$(ask "目标 SSH 端口（回车 22）: ")
+      port=$(ask "目标主控 HTTP 端口（回车沿用原端口）: ")
+      echo "请核对 SSH 主机指纹，认证可能需要两次。目标将监听所有 IPv4 地址，请先限制访问。"
+      warn "迁移成功后原主控保持停止，重启旧机仍可能自动启动。不会修改域名解析。"
+      confirm "仅使用本地数据库，确认暂停原主控并将主程序及数据迁移到 $host 吗" || return 0
+      km_engine migrate "$host" "${sshport:-22}" "$port" ;;
+  esac
+}
+
 menu_komari(){
   clear; info "== Komari 探针（看所有机器的在线、流量、负载） =="
   km_status
@@ -1367,8 +1866,15 @@ menu_komari(){
   echo "3. 重启探针"
   echo "4. 卸载"
   echo "5. 给探针绑定域名 （用 Cloudflare，网址变成 https://你的域名）"
+  echo "6. 备份 Komari 主控"
+  echo "7. 从可信备份恢复主控"
+  echo "8. 通过 SSH 迁移主控到新 VPS"
+  echo "9. 检查主控和迁移完整性"
+  echo "10. 定时自动备份"
   echo "0. 返回"
-  case "$(ask '请选择: ')" in
+  local choice
+  choice=$(ask '请选择: ')
+  case "$choice" in
     1) km_server_install ;;
     2) km_agent_install ;;
     3) km_server_installed && systemctl restart komari
@@ -1376,6 +1882,7 @@ menu_komari(){
        sleep 2; km_status ;;
     4) km_uninstall ;;
     5) km_domain ;;
+    6|7|8|9|10) km_move_menu "$choice" ;;
     *) return ;;
   esac
   pause
@@ -2013,6 +2520,10 @@ main_menu(){
 
 main(){
   need_root
+  if [[ "${1:-}" == --komari-daily ]]; then
+    km_require_python && km_engine daily
+    return $?
+  fi
   load_conf
   install_deps || exit 1
   self_install
